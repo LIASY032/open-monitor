@@ -1,0 +1,4 @@
+interface:
+  display_name: "Open Monitor Guardian"
+  short_description: "Monitor scheduled jobs and trigger AI repair"
+  default_prompt: "Add cross-platform monitoring, reporting, and optional AI-assisted repair for this project's scheduled tasks."

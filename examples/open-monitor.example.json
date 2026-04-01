@@ -1,0 +1,26 @@
+{
+  "workspace": ".",
+  "state_dir": ".open-monitor",
+  "reports_dir": ".open-monitor/reports",
+  "tasks": [
+    {
+      "name": "nightly-sync",
+      "description": "Sync records from the upstream service every night.",
+      "command": ["python3", "scripts/nightly_sync.py"],
+      "expected_interval_seconds": 86400,
+      "max_runtime_seconds": 1800,
+      "repair": {
+        "command": "claude code --print \"Fix task {task_name} in {workspace}. Problem: {issue_summary}. Read {report_path} and {log_path}.\"",
+        "cooldown_seconds": 3600,
+        "rerun_after_repair": false
+      }
+    },
+    {
+      "name": "hourly-cleanup",
+      "description": "Delete expired temporary files every hour.",
+      "command": ["python3", "scripts/cleanup.py"],
+      "expected_interval_seconds": 3600,
+      "max_runtime_seconds": 600
+    }
+  ]
+}
