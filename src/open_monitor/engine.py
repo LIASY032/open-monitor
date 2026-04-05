@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
-from .config import CommandSpec, MonitorConfig, TaskConfig
+from .config import CommandSpec, MonitorConfig, RepairStrategyConfig, TaskConfig, ValidateConfig
 
 
 def now_utc() -> datetime:
@@ -93,6 +93,7 @@ def run_shell_command(
     *,
     cwd: Path,
     env: Mapping[str, str],
+    timeout: Optional[int] = None,
 ) -> Tuple[int, str, str]:
     shell = isinstance(command, str)
     try:
@@ -104,8 +105,11 @@ def run_shell_command(
             text=True,
             shell=shell,
             check=False,
+            timeout=timeout,
         )
         return completed.returncode, completed.stdout, completed.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "Timed out after %ss" % timeout
     except Exception as exc:
         return 127, "", "%s: %s" % (exc.__class__.__name__, exc)
 
@@ -121,6 +125,7 @@ class RunResult:
     command: str
     started_at: str
     finished_at: str
+    validation: Optional[Dict[str, object]] = None
 
 
 @dataclass
@@ -131,6 +136,7 @@ class CheckResult:
     summary: Optional[str] = None
     report_path: Optional[str] = None
     repair_status: Optional[str] = None
+    repair_strategy_id: Optional[str] = None
 
 
 def _base_env(task: TaskConfig) -> Dict[str, str]:
@@ -149,6 +155,40 @@ def load_task_state(config: MonitorConfig, task: TaskConfig) -> Dict[str, object
 
 def save_task_state(config: MonitorConfig, task: TaskConfig, state: Mapping[str, object]) -> None:
     write_json(task_state_path(config, task), state)
+
+
+def run_validation(
+    validate: ValidateConfig,
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    log_dir: Path,
+    log_prefix: str,
+    variables: Mapping[str, object],
+) -> Dict[str, object]:
+    """Run the validation command and return a result dict.
+
+    Returns a dict with keys:
+      passed (bool), exit_code (int), stdout_log (str), stderr_log (str),
+      description (str), command (str).
+    """
+    command = format_command(validate.command, variables)
+    stdout_path = log_dir / (log_prefix + ".validate.stdout.log")
+    stderr_path = log_dir / (log_prefix + ".validate.stderr.log")
+    exit_code, stdout, stderr = run_shell_command(
+        command, cwd=cwd, env=env, timeout=validate.timeout_seconds or None
+    )
+    stdout_path.write_text(stdout, encoding="utf-8")
+    stderr_path.write_text(stderr, encoding="utf-8")
+    return {
+        "passed": exit_code == 0,
+        "exit_code": exit_code,
+        "command": display_command(command),
+        "description": validate.description,
+        "stdout_log": str(stdout_path),
+        "stderr_log": str(stderr_path),
+        "output_summary": (stdout + stderr).strip()[:500],
+    }
 
 
 def run_task(
@@ -206,7 +246,32 @@ def run_task(
     finished = now_utc()
     status = "success" if exit_code == 0 else "failed"
 
-    record = {
+    # --- Validation step ---
+    # If the task itself succeeded but we have a validate config, run it.
+    # A failed validation overrides status to "validation-failed" so that
+    # check_tasks() treats it as an incident even when exit_code was 0.
+    validation_result: Optional[Dict[str, object]] = None
+    if status == "success" and task.validate:
+        variables: Dict[str, object] = {
+            "task_name": task.name,
+            "run_id": run_id,
+            "workspace": str(config.workspace),
+            "working_directory": str(workdir),
+            "stdout_log": str(stdout_path),
+            "stderr_log": str(stderr_path),
+        }
+        validation_result = run_validation(
+            task.validate,
+            cwd=workdir,
+            env=_base_env(task),
+            log_dir=log_dir,
+            log_prefix=run_id,
+            variables=variables,
+        )
+        if not validation_result["passed"]:
+            status = "validation-failed"
+
+    record: Dict[str, object] = {
         "task_name": task.name,
         "run_id": run_id,
         "status": status,
@@ -219,6 +284,8 @@ def run_task(
         "reason": reason,
         "working_directory": str(workdir),
     }
+    if validation_result is not None:
+        record["validation"] = validation_result
     write_json(run_path, record)
 
     state.update(
@@ -232,6 +299,7 @@ def run_task(
             "last_stdout_log": str(stdout_path),
             "last_stderr_log": str(stderr_path),
             "last_reason": reason,
+            "last_validation": validation_result,
         }
     )
     if status == "success":
@@ -251,6 +319,7 @@ def run_task(
         command=formatted_command,
         started_at=to_iso(run_started),
         finished_at=to_iso(finished),
+        validation=validation_result,
     )
 
 
@@ -278,6 +347,26 @@ def detect_incident(task: TaskConfig, state: Mapping[str, object], now: Optional
             "key": "failed:%s" % last_run_id,
             "summary": "Task %s failed on run %s with exit code %s."
             % (task.name, last_run_id, state.get("last_exit_code", "unknown")),
+        }
+
+    # validation-failed: task exited 0 but the result check failed.
+    # This is the case where an AI agent says "done" but the actual
+    # outcome does not meet requirements.
+    if last_status == "validation-failed":
+        last_validation = state.get("last_validation") or {}
+        validate_summary = ""
+        if isinstance(last_validation, dict):
+            validate_summary = str(last_validation.get("output_summary", ""))
+        summary = "Task %s exited successfully but result validation failed on run %s." % (
+            task.name, last_run_id,
+        )
+        if validate_summary:
+            summary += " Validator output: %s" % validate_summary
+        return {
+            "type": "validation-failed",
+            "key": "validation-failed:%s" % last_run_id,
+            "summary": summary,
+            "validate_output": validate_summary,
         }
 
     if task.expected_interval_seconds:
@@ -343,7 +432,32 @@ def write_report(payload: Mapping[str, object]) -> Tuple[Path, Path]:
     ensure_directory(report_path.parent)
     write_json(report_json_path, payload)
 
+    incident = payload.get("incident") or {}
     repair = payload.get("repair")
+    state = payload.get("state") or {}
+
+    # --- Validation section ---
+    last_validation = state.get("last_validation")
+    validation_lines: List[str] = []
+    if isinstance(last_validation, dict):
+        validation_lines.extend(
+            [
+                "## Validation",
+                "",
+                "- Description: %s" % (last_validation.get("description") or "result check"),
+                "- Passed: %s" % last_validation.get("passed", "unknown"),
+                "- Exit code: %s" % last_validation.get("exit_code", "unknown"),
+                "- Command: `%s`" % last_validation.get("command", ""),
+                "- Stdout log: `%s`" % last_validation.get("stdout_log", ""),
+                "- Stderr log: `%s`" % last_validation.get("stderr_log", ""),
+            ]
+        )
+        output_summary = last_validation.get("output_summary", "")
+        if output_summary:
+            validation_lines.extend(["", "Validator output:", "", "```", str(output_summary), "```"])
+        validation_lines.append("")
+
+    # --- Repair section ---
     repair_lines: List[str] = []
     if repair:
         repair_lines.extend(
@@ -351,37 +465,63 @@ def write_report(payload: Mapping[str, object]) -> Tuple[Path, Path]:
                 "## Repair",
                 "",
                 "- Status: %s" % repair.get("status", "unknown"),
-                "- Command: `%s`" % repair.get("command", ""),
-                "- Exit code: %s" % repair.get("exit_code", "unknown"),
-                "- Stdout log: `%s`" % repair.get("stdout_log", ""),
-                "- Stderr log: `%s`" % repair.get("stderr_log", ""),
             ]
         )
-        rerun = repair.get("rerun")
-        if isinstance(rerun, dict):
+        winning_strategy = repair.get("winning_strategy_id")
+        if winning_strategy:
+            repair_lines.append("- Winning strategy: %s" % winning_strategy)
+
+        # Multi-strategy attempts
+        attempts = repair.get("attempts")
+        if isinstance(attempts, list) and attempts:
+            repair_lines.extend(["", "### Strategy Attempts", ""])
+            for attempt in attempts:
+                a_id = attempt.get("strategy_id", "?")
+                a_status = "passed" if attempt.get("validation_passed") else "failed"
+                repair_lines.append("- **%s**: repair exit=%s, validation=%s" % (
+                    a_id, attempt.get("repair_exit_code", "?"), a_status,
+                ))
+                if attempt.get("description"):
+                    repair_lines.append("  - %s" % attempt["description"])
+                repair_lines.append("  - Repair log: `%s`" % attempt.get("repair_stdout_log", ""))
+                if attempt.get("validation_stdout_log"):
+                    repair_lines.append("  - Validation log: `%s`" % attempt["validation_stdout_log"])
+            repair_lines.append("")
+        else:
+            # Single strategy
             repair_lines.extend(
                 [
-                    "- Verification rerun status: %s" % rerun.get("status", "unknown"),
-                    "- Verification rerun exit code: %s" % rerun.get("exit_code", "unknown"),
+                    "- Command: `%s`" % repair.get("command", ""),
+                    "- Exit code: %s" % repair.get("exit_code", "unknown"),
+                    "- Stdout log: `%s`" % repair.get("stdout_log", ""),
+                    "- Stderr log: `%s`" % repair.get("stderr_log", ""),
                 ]
             )
-        repair_lines.append("")
+            rerun = repair.get("rerun")
+            if isinstance(rerun, dict):
+                repair_lines.extend(
+                    [
+                        "- Verification rerun status: %s" % rerun.get("status", "unknown"),
+                        "- Verification rerun exit code: %s" % rerun.get("exit_code", "unknown"),
+                    ]
+                )
+            repair_lines.append("")
 
     lines = [
         "# Open Monitor Incident Report",
         "",
         "- Generated at: %s" % payload.get("generated_at", ""),
         "- Task: %s" % payload["task"]["name"],  # type: ignore[index]
-        "- Issue type: %s" % payload["incident"]["type"],  # type: ignore[index]
-        "- Summary: %s" % payload["incident"]["summary"],  # type: ignore[index]
+        "- Issue type: %s" % incident.get("type", ""),
+        "- Summary: %s" % incident.get("summary", ""),
         "",
         "## Last Known State",
         "",
-        "- Last status: %s" % payload["state"].get("last_status", "unknown"),  # type: ignore[index]
-        "- Last run id: %s" % payload["state"].get("last_run_id", "unknown"),  # type: ignore[index]
-        "- Last exit code: %s" % payload["state"].get("last_exit_code", "unknown"),  # type: ignore[index]
-        "- Last started at: %s" % payload["state"].get("last_started_at", "unknown"),  # type: ignore[index]
-        "- Last finished at: %s" % payload["state"].get("last_finished_at", "unknown"),  # type: ignore[index]
+        "- Last status: %s" % state.get("last_status", "unknown"),
+        "- Last run id: %s" % state.get("last_run_id", "unknown"),
+        "- Last exit code: %s" % state.get("last_exit_code", "unknown"),
+        "- Last started at: %s" % state.get("last_started_at", "unknown"),
+        "- Last finished at: %s" % state.get("last_finished_at", "unknown"),
         "- Working directory: `%s`" % payload["task"]["working_directory"],  # type: ignore[index]
         "",
         "## Evidence",
@@ -391,9 +531,22 @@ def write_report(payload: Mapping[str, object]) -> Tuple[Path, Path]:
         "- JSON report: `%s`" % payload["paths"].get("report_json_path", ""),  # type: ignore[index]
         "",
     ]
+    lines.extend(validation_lines)
     lines.extend(repair_lines)
     report_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
     return report_path, report_json_path
+
+
+def _effective_strategies(task: TaskConfig) -> List[RepairStrategyConfig]:
+    """Return the list of strategies to try, normalising the single-command form."""
+    if not task.repair:
+        return []
+    if task.repair.strategies:
+        return task.repair.strategies
+    if task.repair.command:
+        from .config import RepairStrategyConfig as _RSC
+        return [_RSC(id="default", command=task.repair.command, description="")]
+    return []
 
 
 def attempt_repair(
@@ -418,18 +571,19 @@ def attempt_repair(
                 "exit_code": 0,
                 "stdout_log": "",
                 "stderr_log": "",
+                "attempts": [],
             }
 
     log_dir = ensure_directory(task_log_dir(config, task))
-    repair_id = "repair-" + now.strftime("%Y%m%dT%H%M%SZ")
-    stdout_path = log_dir / (repair_id + ".stdout.log")
-    stderr_path = log_dir / (repair_id + ".stderr.log")
+    workdir = task.working_directory or config.workspace
+    env = _base_env(task)
 
-    variables = {
+    base_variables: Dict[str, object] = {
         "task_name": task.name,
         "task_description": task.description,
         "issue_type": incident.get("type", ""),
         "issue_summary": incident.get("summary", ""),
+        "validate_output": incident.get("validate_output", ""),
         "workspace": str(config.workspace),
         "state_dir": str(config.state_dir),
         "report_path": report_payload["paths"]["report_path"],  # type: ignore[index]
@@ -438,25 +592,103 @@ def attempt_repair(
         "last_run_id": state.get("last_run_id", ""),
         "last_exit_code": state.get("last_exit_code", ""),
     }
-    command = format_command(task.repair.command, variables)
-    exit_code, stdout, stderr = run_shell_command(command, cwd=task.working_directory or config.workspace, env=_base_env(task))
-    stdout_path.write_text(stdout, encoding="utf-8")
-    stderr_path.write_text(stderr, encoding="utf-8")
 
-    result: Dict[str, object] = {
-        "status": "success" if exit_code == 0 else "failed",
-        "command": display_command(command),
-        "exit_code": exit_code,
-        "stdout_log": str(stdout_path),
-        "stderr_log": str(stderr_path),
-    }
+    strategies = _effective_strategies(task)
+    attempts: List[Dict[str, object]] = []
+    winning_strategy_id: Optional[str] = None
+    final_status = "failed"
+
+    for strategy in strategies:
+        repair_id = "repair-%s-%s" % (slugify(strategy.id), now.strftime("%Y%m%dT%H%M%SZ"))
+        stdout_path = log_dir / (repair_id + ".stdout.log")
+        stderr_path = log_dir / (repair_id + ".stderr.log")
+
+        variables = dict(base_variables)
+        variables["strategy_id"] = strategy.id
+        variables["strategy_description"] = strategy.description
+
+        command = format_command(strategy.command, variables)
+        repair_exit_code, repair_stdout, repair_stderr = run_shell_command(
+            command, cwd=workdir, env=env
+        )
+        stdout_path.write_text(repair_stdout, encoding="utf-8")
+        stderr_path.write_text(repair_stderr, encoding="utf-8")
+
+        attempt: Dict[str, object] = {
+            "strategy_id": strategy.id,
+            "description": strategy.description,
+            "repair_command": display_command(command),
+            "repair_exit_code": repair_exit_code,
+            "repair_stdout_log": str(stdout_path),
+            "repair_stderr_log": str(stderr_path),
+            "validation_passed": None,
+            "validation_stdout_log": None,
+            "validation_stderr_log": None,
+        }
+
+        # Re-run the original task after repair (backward-compat rerun_after_repair)
+        rerun_result: Optional[Dict[str, object]] = None
+        if repair_exit_code == 0 and task.repair.rerun_after_repair and task.command and not task.validate:
+            rerun = run_task(config, task, None, reason="repair-verification")
+            rerun_result = asdict(rerun)
+            attempt["rerun"] = rerun_result
+
+        # Run validation to check actual result
+        validation_passed: Optional[bool] = None
+        if repair_exit_code == 0 and task.validate:
+            validate_variables: Dict[str, object] = dict(base_variables)
+            validate_variables["run_id"] = str(state.get("last_run_id", ""))
+            validate_result = run_validation(
+                task.validate,
+                cwd=workdir,
+                env=env,
+                log_dir=log_dir,
+                log_prefix=repair_id,
+                variables=validate_variables,
+            )
+            validation_passed = bool(validate_result["passed"])
+            attempt["validation_passed"] = validation_passed
+            attempt["validation_stdout_log"] = validate_result["stdout_log"]
+            attempt["validation_stderr_log"] = validate_result["stderr_log"]
+            attempt["validation_output_summary"] = validate_result.get("output_summary", "")
+        elif rerun_result is not None:
+            # fall back to rerun exit code
+            validation_passed = rerun_result.get("status") == "success"
+            attempt["validation_passed"] = validation_passed
+
+        attempts.append(attempt)
+
+        # Mark as success only when the result is verified:
+        # - validation passed (validate step), OR
+        # - rerun succeeded (backward-compat rerun_after_repair)
+        rerun_succeeded = (
+            isinstance(attempt.get("rerun"), dict)
+            and isinstance(attempt["rerun"], dict)
+            and attempt["rerun"].get("status") == "success"
+        )
+        if validation_passed is True or rerun_succeeded:
+            winning_strategy_id = strategy.id
+            final_status = "success"
+            break  # stop trying more strategies
+
     state["last_repair_at"] = to_iso(now)
     state["last_repair_issue_key"] = incident.get("key")
-    state["last_repair_status"] = result["status"]
+    state["last_repair_status"] = final_status
+    if winning_strategy_id:
+        state["last_repair_strategy_id"] = winning_strategy_id
 
-    if exit_code == 0 and task.repair.rerun_after_repair and task.command:
-        rerun = run_task(config, task, None, reason="repair-verification")
-        result["rerun"] = asdict(rerun)
+    result: Dict[str, object] = {
+        "status": final_status,
+        "winning_strategy_id": winning_strategy_id,
+        "attempts": attempts,
+        # Keep legacy fields for backward compat with single-strategy callers
+        "command": display_command(strategies[0].command) if strategies else "",
+        "exit_code": attempts[0]["repair_exit_code"] if attempts else 0,
+        "stdout_log": attempts[0]["repair_stdout_log"] if attempts else "",
+        "stderr_log": attempts[0]["repair_stderr_log"] if attempts else "",
+    }
+    if attempts and attempts[0].get("rerun"):
+        result["rerun"] = attempts[0]["rerun"]
 
     return result
 
@@ -495,8 +727,12 @@ def check_tasks(config: MonitorConfig, repair: bool = False) -> Tuple[List[Check
             report_path = str(report_base_path(config, incident_id).with_suffix(".md"))
 
         resolved = False
-        if repair_result and isinstance(repair_result.get("rerun"), dict):
-            resolved = repair_result["rerun"].get("status") == "success"
+        if repair_result:
+            resolved = repair_result.get("status") == "success"
+
+        winning_strategy_id: Optional[str] = None
+        if repair_result:
+            winning_strategy_id = repair_result.get("winning_strategy_id")  # type: ignore[assignment]
 
         if resolved:
             state["last_reported_issue_key"] = None
@@ -515,6 +751,7 @@ def check_tasks(config: MonitorConfig, repair: bool = False) -> Tuple[List[Check
                 summary=str(incident["summary"]),
                 report_path=report_path,
                 repair_status=repair_result.get("status") if repair_result else None,
+                repair_strategy_id=winning_strategy_id,
             )
         )
 

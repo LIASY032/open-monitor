@@ -72,10 +72,46 @@ def _resolve_path(path_value: Optional[str], root: Path, default: Optional[Path]
 
 
 @dataclass
-class RepairConfig:
+class ValidateConfig:
+    """Command that verifies the task's actual result, not just its exit code.
+
+    Run after every successful task execution. If this command exits non-zero,
+    the run is marked ``validation-failed`` and treated as an incident — even
+    when the task's own exit code was 0.
+
+    Example: a P&L model that exits 0 but still produces a negative result.
+    """
     command: CommandSpec
+    description: str = ""
+    timeout_seconds: int = 120
+
+
+@dataclass
+class RepairStrategyConfig:
+    """One concrete repair approach to try when an incident is detected.
+
+    Multiple strategies can be listed under ``repair.strategies``.  Open Monitor
+    tries them in order (sequence mode) and stops as soon as one passes
+    post-repair validation.
+    """
+    id: str
+    command: CommandSpec
+    description: str = ""
+
+
+@dataclass
+class RepairConfig:
+    """Repair configuration for a task.
+
+    Backward-compatible: set ``command`` for a single strategy.
+    Set ``strategies`` for multiple approaches tried in order.
+    After each strategy, validation is re-run (if configured); the first
+    strategy whose repair passes validation is the winner.
+    """
+    command: Optional[CommandSpec] = None      # single-strategy (backward compat)
+    strategies: List[RepairStrategyConfig] = field(default_factory=list)
     cooldown_seconds: int = 1800
-    rerun_after_repair: bool = False
+    rerun_after_repair: bool = False           # kept for backward compat
 
 
 @dataclass
@@ -87,6 +123,7 @@ class TaskConfig:
     expected_interval_seconds: Optional[int] = None
     max_runtime_seconds: Optional[int] = None
     env: Dict[str, str] = field(default_factory=dict)
+    validate: Optional[ValidateConfig] = None  # result verification step
     repair: Optional[RepairConfig] = None
 
 
@@ -130,16 +167,58 @@ def load_config(path: Union[str, Path]) -> MonitorConfig:
         name = item.get("name")
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Each task needs a non-empty string name")
-        repair = None
+
+        # --- validate block ---
+        validate: Optional[ValidateConfig] = None
+        validate_payload = item.get("validate")
+        if validate_payload is not None:
+            if not isinstance(validate_payload, dict):
+                raise TypeError("validate for task %s must be an object" % name)
+            validate_command = _coerce_command(validate_payload.get("command"), "validate.command")
+            if validate_command is None:
+                raise ValueError("validate.command is required when validate is configured")
+            validate = ValidateConfig(
+                command=validate_command,
+                description=str(validate_payload.get("description", "")),
+                timeout_seconds=int(validate_payload.get("timeout_seconds", 120)),
+            )
+
+        # --- repair block ---
+        repair: Optional[RepairConfig] = None
         repair_payload = item.get("repair")
         if repair_payload is not None:
             if not isinstance(repair_payload, dict):
                 raise TypeError("repair for task %s must be an object" % name)
             repair_command = _coerce_command(repair_payload.get("command"), "repair.command")
-            if repair_command is None:
-                raise ValueError("repair.command is required when repair is configured")
+
+            strategies: List[RepairStrategyConfig] = []
+            raw_strategies = repair_payload.get("strategies")
+            if raw_strategies:
+                if not isinstance(raw_strategies, list):
+                    raise TypeError("repair.strategies for task %s must be a list" % name)
+                for idx, s in enumerate(raw_strategies):
+                    if not isinstance(s, dict):
+                        raise TypeError("repair.strategies[%d] for task %s must be an object" % (idx, name))
+                    s_command = _coerce_command(s.get("command"), "repair.strategies[%d].command" % idx)
+                    if s_command is None:
+                        raise ValueError("repair.strategies[%d].command is required" % idx)
+                    s_id = str(s.get("id", "strategy-%d" % idx))
+                    strategies.append(
+                        RepairStrategyConfig(
+                            id=s_id,
+                            command=s_command,
+                            description=str(s.get("description", "")),
+                        )
+                    )
+
+            if repair_command is None and not strategies:
+                raise ValueError(
+                    "repair for task %s must have either 'command' or 'strategies'" % name
+                )
+
             repair = RepairConfig(
                 command=repair_command,
+                strategies=strategies,
                 cooldown_seconds=int(repair_payload.get("cooldown_seconds", 1800)),
                 rerun_after_repair=bool(repair_payload.get("rerun_after_repair", False)),
             )
@@ -161,6 +240,7 @@ def load_config(path: Union[str, Path]) -> MonitorConfig:
             if item.get("max_runtime_seconds") is not None
             else None,
             env=env,
+            validate=validate,
             repair=repair,
         )
         task_map[name] = task

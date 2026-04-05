@@ -21,6 +21,38 @@
       "command": ["python3", "scripts/cleanup.py"],
       "expected_interval_seconds": 3600,
       "max_runtime_seconds": 600
+    },
+    {
+      "name": "pnl-model",
+      "description": "Run the P&L model. Result must be positive — exit 0 is not enough.",
+      "command": ["python3", "scripts/run_pnl_model.py"],
+      "expected_interval_seconds": 3600,
+      "max_runtime_seconds": 300,
+      "validate": {
+        "description": "Assert that the computed P&L is positive",
+        "command": ["python3", "scripts/check_pnl.py", "--assert-positive"],
+        "timeout_seconds": 60
+      },
+      "repair": {
+        "cooldown_seconds": 1800,
+        "strategies": [
+          {
+            "id": "claude-fix-params",
+            "description": "Ask Claude to fix by adjusting model parameters",
+            "command": "claude code --print \"Fix the P&L model in {workspace}. The model ran successfully (exit 0) but validation failed. Validator output: {validate_output}. Problem: {issue_summary}. Read {report_path}. Strategy: adjust model parameters to make P&L positive.\""
+          },
+          {
+            "id": "codex-rewrite-logic",
+            "description": "Ask Codex to rewrite the core calculation logic",
+            "command": "codex exec \"The P&L model in {workspace} exits 0 but produces wrong results. Validator says: {validate_output}. Report: {report_path}. Rewrite the core calculation in scripts/run_pnl_model.py so the result is positive.\""
+          },
+          {
+            "id": "claude-full-debug",
+            "description": "Ask Claude to do a full debug of both model and validator",
+            "command": "claude code --print \"Perform a full debug of the P&L model in {workspace}. The model exits 0 but validation ({validate_output}) still fails after previous repair attempts. Examine both scripts/run_pnl_model.py and scripts/check_pnl.py. Read {report_path} and {log_path}. Fix the root cause and confirm the fix passes the validator.\""
+          }
+        ]
+      }
     }
   ]
 }

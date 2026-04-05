@@ -60,11 +60,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         override_command = _strip_command_prefix(list(args.override))
         command = override_command if override_command else None
         result = run_task(config, task, command)
+
+        validation = result.validation
+        if validation is not None:
+            v_tag = " validation=%s" % ("passed" if validation.get("passed") else "FAILED")
+        else:
+            v_tag = ""
+
         print(
-            "%s %s exit=%s reportable_logs=%s,%s"
-            % (result.task_name, result.status, result.exit_code, result.stdout_log, result.stderr_log)
+            "%s %s exit=%s%s logs=%s,%s"
+            % (result.task_name, result.status, result.exit_code, v_tag, result.stdout_log, result.stderr_log)
         )
-        return 0 if result.exit_code == 0 else result.exit_code
+        if result.status == "success":
+            return 0
+        if result.status == "validation-failed":
+            return 1  # exit 0 from task but validation failed
+        return result.exit_code  # preserve raw exit code for failed runs
 
     if args.subcommand == "check":
         config = load_config(args.config)
@@ -79,6 +90,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 line = "%s unhealthy type=%s" % (item.task_name, item.incident_type)
                 if item.repair_status:
                     line += " repair=%s" % item.repair_status
+                if item.repair_strategy_id:
+                    line += " strategy=%s" % item.repair_strategy_id
                 if item.report_path:
                     line += " report=%s" % item.report_path
                 print(line)

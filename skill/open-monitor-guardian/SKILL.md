@@ -46,8 +46,31 @@ Examples:
 2. Codex:
    `codex exec "Repair task {task_name} in {workspace}. Use {report_path} and {log_path}. Explain the change."`
 
+## Automatic validation via Claude Code Stop hook
+
+If the user wants validation to run automatically after every Claude session (no manual invocation), add a `Stop` hook to `~/.claude/settings.json`:
+
+```json
+"hooks": {
+  "Stop": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "bash ~/.claude/scripts/open-monitor-autocheck.sh"
+        }
+      ]
+    }
+  ]
+}
+```
+
+The script (`~/.claude/scripts/open-monitor-autocheck.sh`) walks up from the current directory to find `open-monitor.json`, runs `open-monitor check --repair`, and surfaces any `validation-failed` or unhealthy results directly in the Claude session. If everything passes or no config is found, it exits silently.
+
 ## Notes
 
 - Open Monitor is scheduler-agnostic, so do not tie the design to only one operating system.
 - If the user already has a scheduler, keep it and only wrap or supervise it.
 - If the user cannot wrap the task directly, explain that Open Monitor needs either `run` wrapping or a custom heartbeat integration to observe health.
+- The `validate` block runs automatically on every `open-monitor run` — no separate call needed. It checks the actual result, not just the exit code.
