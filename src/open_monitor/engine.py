@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 from .config import CommandSpec, MonitorConfig, RepairStrategyConfig, TaskConfig, ValidateConfig
+from .detect import detect_ai_tool, is_repair_in_progress, repair_lock_path
 
 
 def now_utc() -> datetime:
@@ -578,6 +579,7 @@ def attempt_repair(
     workdir = task.working_directory or config.workspace
     env = _base_env(task)
 
+    ai_tool = detect_ai_tool() or ""
     base_variables: Dict[str, object] = {
         "task_name": task.name,
         "task_description": task.description,
@@ -591,6 +593,8 @@ def attempt_repair(
         "log_path": state.get("last_stderr_log") or state.get("last_stdout_log") or "",
         "last_run_id": state.get("last_run_id", ""),
         "last_exit_code": state.get("last_exit_code", ""),
+        # {ai_tool} resolves to the detected or env-specified AI coding tool name.
+        "ai_tool": ai_tool,
     }
 
     strategies = _effective_strategies(task)
@@ -598,78 +602,94 @@ def attempt_repair(
     winning_strategy_id: Optional[str] = None
     final_status = "failed"
 
-    for strategy in strategies:
-        repair_id = "repair-%s-%s" % (slugify(strategy.id), now.strftime("%Y%m%dT%H%M%SZ"))
-        stdout_path = log_dir / (repair_id + ".stdout.log")
-        stderr_path = log_dir / (repair_id + ".stderr.log")
+    # Acquire a lock file so that any AI tool invoked for repair cannot
+    # trigger the Claude Code Stop hook and start a recursive repair cycle.
+    lock = repair_lock_path(config.state_dir)
+    try:
+        ensure_directory(config.state_dir)
+        lock.touch()
+    except OSError:
+        pass
 
-        variables = dict(base_variables)
-        variables["strategy_id"] = strategy.id
-        variables["strategy_description"] = strategy.description
+    try:
+        for strategy in strategies:
+            repair_id = "repair-%s-%s" % (slugify(strategy.id), now.strftime("%Y%m%dT%H%M%SZ"))
+            stdout_path = log_dir / (repair_id + ".stdout.log")
+            stderr_path = log_dir / (repair_id + ".stderr.log")
 
-        command = format_command(strategy.command, variables)
-        repair_exit_code, repair_stdout, repair_stderr = run_shell_command(
-            command, cwd=workdir, env=env
-        )
-        stdout_path.write_text(repair_stdout, encoding="utf-8")
-        stderr_path.write_text(repair_stderr, encoding="utf-8")
+            variables = dict(base_variables)
+            variables["strategy_id"] = strategy.id
+            variables["strategy_description"] = strategy.description
 
-        attempt: Dict[str, object] = {
-            "strategy_id": strategy.id,
-            "description": strategy.description,
-            "repair_command": display_command(command),
-            "repair_exit_code": repair_exit_code,
-            "repair_stdout_log": str(stdout_path),
-            "repair_stderr_log": str(stderr_path),
-            "validation_passed": None,
-            "validation_stdout_log": None,
-            "validation_stderr_log": None,
-        }
-
-        # Re-run the original task after repair (backward-compat rerun_after_repair)
-        rerun_result: Optional[Dict[str, object]] = None
-        if repair_exit_code == 0 and task.repair.rerun_after_repair and task.command and not task.validate:
-            rerun = run_task(config, task, None, reason="repair-verification")
-            rerun_result = asdict(rerun)
-            attempt["rerun"] = rerun_result
-
-        # Run validation to check actual result
-        validation_passed: Optional[bool] = None
-        if repair_exit_code == 0 and task.validate:
-            validate_variables: Dict[str, object] = dict(base_variables)
-            validate_variables["run_id"] = str(state.get("last_run_id", ""))
-            validate_result = run_validation(
-                task.validate,
-                cwd=workdir,
-                env=env,
-                log_dir=log_dir,
-                log_prefix=repair_id,
-                variables=validate_variables,
+            command = format_command(strategy.command, variables)
+            repair_exit_code, repair_stdout, repair_stderr = run_shell_command(
+                command, cwd=workdir, env=env
             )
-            validation_passed = bool(validate_result["passed"])
-            attempt["validation_passed"] = validation_passed
-            attempt["validation_stdout_log"] = validate_result["stdout_log"]
-            attempt["validation_stderr_log"] = validate_result["stderr_log"]
-            attempt["validation_output_summary"] = validate_result.get("output_summary", "")
-        elif rerun_result is not None:
-            # fall back to rerun exit code
-            validation_passed = rerun_result.get("status") == "success"
-            attempt["validation_passed"] = validation_passed
+            stdout_path.write_text(repair_stdout, encoding="utf-8")
+            stderr_path.write_text(repair_stderr, encoding="utf-8")
 
-        attempts.append(attempt)
+            attempt: Dict[str, object] = {
+                "strategy_id": strategy.id,
+                "description": strategy.description,
+                "repair_command": display_command(command),
+                "repair_exit_code": repair_exit_code,
+                "repair_stdout_log": str(stdout_path),
+                "repair_stderr_log": str(stderr_path),
+                "validation_passed": None,
+                "validation_stdout_log": None,
+                "validation_stderr_log": None,
+            }
 
-        # Mark as success only when the result is verified:
-        # - validation passed (validate step), OR
-        # - rerun succeeded (backward-compat rerun_after_repair)
-        rerun_succeeded = (
-            isinstance(attempt.get("rerun"), dict)
-            and isinstance(attempt["rerun"], dict)
-            and attempt["rerun"].get("status") == "success"
-        )
-        if validation_passed is True or rerun_succeeded:
-            winning_strategy_id = strategy.id
-            final_status = "success"
-            break  # stop trying more strategies
+            # Re-run the original task after repair (backward-compat rerun_after_repair)
+            rerun_result: Optional[Dict[str, object]] = None
+            if repair_exit_code == 0 and task.repair.rerun_after_repair and task.command and not task.validate:
+                rerun = run_task(config, task, None, reason="repair-verification")
+                rerun_result = asdict(rerun)
+                attempt["rerun"] = rerun_result
+
+            # Run validation to check actual result
+            validation_passed: Optional[bool] = None
+            if repair_exit_code == 0 and task.validate:
+                validate_variables: Dict[str, object] = dict(base_variables)
+                validate_variables["run_id"] = str(state.get("last_run_id", ""))
+                validate_result = run_validation(
+                    task.validate,
+                    cwd=workdir,
+                    env=env,
+                    log_dir=log_dir,
+                    log_prefix=repair_id,
+                    variables=validate_variables,
+                )
+                validation_passed = bool(validate_result["passed"])
+                attempt["validation_passed"] = validation_passed
+                attempt["validation_stdout_log"] = validate_result["stdout_log"]
+                attempt["validation_stderr_log"] = validate_result["stderr_log"]
+                attempt["validation_output_summary"] = validate_result.get("output_summary", "")
+            elif rerun_result is not None:
+                # fall back to rerun exit code
+                validation_passed = rerun_result.get("status") == "success"
+                attempt["validation_passed"] = validation_passed
+
+            attempts.append(attempt)
+
+            # Mark as success only when the result is verified:
+            # - validation passed (validate step), OR
+            # - rerun succeeded (backward-compat rerun_after_repair)
+            rerun_succeeded = (
+                isinstance(attempt.get("rerun"), dict)
+                and isinstance(attempt["rerun"], dict)
+                and attempt["rerun"].get("status") == "success"
+            )
+            if validation_passed is True or rerun_succeeded:
+                winning_strategy_id = strategy.id
+                final_status = "success"
+                break  # stop trying more strategies
+
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
 
     state["last_repair_at"] = to_iso(now)
     state["last_repair_issue_key"] = incident.get("key")
@@ -697,6 +717,10 @@ def check_tasks(config: MonitorConfig, repair: bool = False) -> Tuple[List[Check
     ensure_directory(config.state_dir)
     ensure_directory(config.reports_dir)
     now = now_utc()
+    # Never attempt repair if a repair is already running (prevents recursive invocation
+    # when the Claude Code Stop hook fires mid-repair).
+    if repair and is_repair_in_progress(config.state_dir):
+        repair = False
     results: List[CheckResult] = []
     unresolved = 0
 

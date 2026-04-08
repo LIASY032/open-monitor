@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "open-monitor"
-version = "0.1.0"
-description = "Cross-platform scheduled task monitoring, reporting, and AI-assisted repair."
+version = "0.2.0"
+description = "AI session result validator with auto-repair for Claude Code, Codex, OpenClaw and more."
 readme = "README.md"
 requires-python = ">=3.8"
 authors = [
