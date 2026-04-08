@@ -1,87 +1,198 @@
 # Open Monitor
 
-Open Monitor is a small guard dog for scheduled jobs.
+Validate the final result of every AI coding session — and auto-repair failures using Claude Code, Codex, OpenClaw, or any other AI tool.
 
-Simple version:
+---
 
-- A scheduled task (automatic job) is like a robot that should wake up and do work on time.
-- This project watches that robot.
-- If the robot crashes, stays silent for too long, or gets stuck, Open Monitor writes a report.
-- It can also call an AI repair tool such as Claude Code or Codex through a normal shell command.
+## The problem
 
-Professional version:
+AI agents exit 0 and say "done" even when the actual result is wrong.  
+Open Monitor catches that gap: it runs your test suite (or any validation command) after each session, and if it fails, it automatically calls the AI tool again with the full incident context until the result passes.
 
-- Open Monitor is a cross-platform command-line monitor for scheduled automation.
-- It wraps job execution, stores state, detects failed runs, stale schedules, and hung tasks, then generates incident reports.
-- Repairs are handled through a configurable repair command, so you can plug in `claude`, `codex`, or any other command-line agent.
-- It is scheduler-agnostic (not tied to one scheduler), which makes it usable with `cron` (Unix task timer), `launchd` (macOS job scheduler), `systemd timers` (Linux service timer), and Windows Task Scheduler.
-
-## Why It Matters
-
-- Silent failure is dangerous because a task can stop working without telling anyone.
-- **Exit code 0 does not mean the result is correct.** An AI agent can say "I fixed it" while the real outcome still fails — for example, a model that must produce positive P&L but still produces negative P&L. Open Monitor's `validate` step catches this.
-- A report matters because it turns "something feels wrong" into evidence you can inspect.
-- Automated repair matters because some failures are repetitive and can be fixed faster by an AI coding agent.
-- **Multi-strategy repair** means Open Monitor can try several different AI approaches in order and stop as soon as one actually passes validation — not just exits 0.
-
-Examples:
-
-1. Everyday example: a daily backup job stops running for 2 days and nobody notices.
-2. Engineering example: a sync job starts failing after an API key changes.
-3. Operations example: a cleanup task hangs forever and blocks later runs.
-4. AI delivery example: an agent reports "model P&L fixed" but the validator still sees negative P&L. Open Monitor flags it and tries the next repair strategy.
-
-## What Open Monitor Does
-
-1. `run`
-Runs a job through Open Monitor, records start and finish times, saves output logs, and marks the task as success or failure.
-After the task exits 0, if a `validate` command is configured it runs immediately to check the actual result.
-If validation fails the run is marked `validation-failed` and treated as an incident.
-
-Examples:
-
-- Everyday example: wrap a nightly export script so every run leaves a trace.
-- Field example: wrap a P&L model and add a validator that asserts the result is positive.
-
-2. `check`
-Looks at the latest state for each configured task and decides whether the task is healthy or unhealthy.
-Detects four incident types: `failed`, `validation-failed`, `stale`, `hung`, and `never-ran`.
-
-Examples:
-
-- Everyday example: a job should run every hour, but the last success was 5 hours ago.
-- Field example: a task exited 0 but the result validator says the output is still wrong.
-
-3. `repair`
-Optionally launches a repair command when a new problem is detected.
-Supports a single command (backward-compatible) or a ranked list of strategies.
-After each strategy, the validator re-runs; Open Monitor stops when one strategy passes.
-All attempts are recorded in the incident report.
-
-Examples:
-
-- Everyday example: call a script that opens a ticket and posts a notification.
-- Field example: try Claude first with one approach, then Codex with a different approach, stop on the first one that passes the validator.
+---
 
 ## Installation
 
+### macOS — Homebrew (recommended)
+
 ```bash
-python3 -m pip install -e .
+brew tap liasy032/tap
+brew install open-monitor
 ```
 
-Windows example:
+Or install the latest HEAD directly without a tap:
+
+```bash
+brew install --HEAD https://raw.githubusercontent.com/liasy032/open-monitor/main/Formula/open-monitor.rb
+```
+
+### Linux — pipx (recommended)
+
+```bash
+# Install pipx if you don't have it
+python3 -m pip install --user pipx
+python3 -m pipx ensurepath
+
+# Install open-monitor
+pipx install git+https://github.com/liasy032/open-monitor.git
+```
+
+### Linux / macOS — pip
+
+```bash
+pip install --user git+https://github.com/liasy032/open-monitor.git
+```
+
+Make sure `~/.local/bin` is in your `PATH`:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc   # bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc    # zsh
+source ~/.bashrc   # reload
+```
+
+### One-line script (Linux / macOS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liasy032/open-monitor/main/install.sh | bash
+```
+
+### Windows
 
 ```powershell
-py -m pip install -e .
+pip install git+https://github.com/liasy032/open-monitor.git
 ```
 
-## Quick Start
+### From source
 
-1. Create a config file from `examples/open-monitor.example.json`.
-2. Schedule your real work through `open-monitor run`.
-3. Schedule `open-monitor check --repair` on a short interval.
+```bash
+git clone https://github.com/liasy032/open-monitor.git
+cd open-monitor
+pip install -e .
+```
 
-Minimal config (single repair command, no validation):
+### Verify
+
+```bash
+open-monitor --version
+```
+
+---
+
+## Quick start — one command
+
+```bash
+cd your-project
+open-monitor init
+```
+
+That is all.  
+`init` auto-detects your AI tool, your test command, creates `open-monitor.json`, and installs the Claude Code Stop hook.  
+From that point on, every time a Claude Code session ends the result is validated automatically.
+
+```text
+Created: /your-project/open-monitor.json
+AI tool:  claude (auto-detected)
+Validate: python -m pytest --tb=short -q (auto-detected)
+Hook:     installed → /your-project/.claude/settings.json
+
+Done. Claude Code sessions will now be validated automatically.
+  Manual check:  open-monitor check --config open-monitor.json --repair
+```
+
+### Options for `init`
+
+| Flag | Meaning |
+| ------ | --------- |
+| `--ai claude\|codex\|openclaw\|opencode\|aider` | Force a specific AI tool instead of auto-detecting |
+| `--no-hook` | Skip Claude Code Stop hook installation |
+| `--force` | Overwrite an existing `open-monitor.json` |
+
+---
+
+## How the loop works
+
+```text
+Claude Code session ends
+        │
+        ▼
+  Stop hook fires
+  open-monitor check --repair
+        │
+   validation?
+  ┌─────┴──────┐
+pass          fail
+  │             │
+  ▼             ▼
+ done     invoke AI tool
+           (claude / codex / …)
+                │
+           validation?
+          ┌─────┴──────┐
+         pass          fail
+           │             │
+           ▼         try next
+          done        strategy
+                      (cooldown if all fail)
+```
+
+A **lock file** (`.open-monitor/.repair-in-progress`) prevents the Stop hook from firing again while a repair is already running, so there is no infinite recursion.
+
+---
+
+## Commands
+
+### `open-monitor init [project-dir]`
+
+One-click setup. See [Quick start](#quick-start--one-command).
+
+### `open-monitor check --config <path> [--repair] [--quiet] [--json]`
+
+Inspect all tasks and detect incidents.
+
+| Flag | Meaning |
+| ------ | --------- |
+| `--repair` | Attempt configured repair strategies for new incidents |
+| `--quiet` | Suppress output when healthy; always exits 0 (safe for hooks) |
+| `--json` | Print results as JSON |
+
+Exit code: `0` = all healthy (or `--quiet`), `1` = unresolved incidents.
+
+### `open-monitor run --config <path> <task-name> [-- override-command]`
+
+Run one task and record its result.  
+Pass `-- <cmd>` to override the command without changing the config.
+
+```bash
+open-monitor run --config ./open-monitor.json nightly-sync -- python3 scripts/sync.py --full
+```
+
+Exit code: `0` = success, `1` = validation-failed, task's exit code otherwise.
+
+### `open-monitor hook install|uninstall|status [project-dir]`
+
+Manage the Claude Code Stop hook independently of `init`.
+
+```bash
+# Install hook pointing at a specific config
+open-monitor hook install --config ./open-monitor.json
+
+# Check whether hook is installed
+open-monitor hook status
+
+# Remove hook
+open-monitor hook uninstall
+```
+
+### `open-monitor --version`
+
+Print the installed version.
+
+---
+
+## Configuration reference
+
+`open-monitor.json` (or `.yaml`):
 
 ```json
 {
@@ -90,48 +201,28 @@ Minimal config (single repair command, no validation):
   "reports_dir": ".open-monitor/reports",
   "tasks": [
     {
-      "name": "nightly-sync",
-      "description": "Pull data from the upstream service every night.",
-      "command": ["python3", "scripts/nightly_sync.py"],
+      "name": "ai-session",
+      "description": "Validate the last AI coding session",
+      "command": ["python3", "scripts/run.py"],
       "expected_interval_seconds": 86400,
       "max_runtime_seconds": 1800,
-      "repair": {
-        "command": "claude code --print \"Fix task {task_name} in {workspace}. Problem: {issue_summary}. Read {report_path} and {log_path}.\"",
-        "cooldown_seconds": 3600
-      }
-    }
-  ]
-}
-```
-
-Config with result validation and multi-strategy repair:
-
-```json
-{
-  "workspace": ".",
-  "tasks": [
-    {
-      "name": "pnl-model",
-      "description": "Run the P&L model. Result must be positive.",
-      "command": ["python3", "scripts/run_pnl_model.py"],
-      "expected_interval_seconds": 3600,
       "validate": {
-        "description": "Assert that computed P&L is positive",
-        "command": ["python3", "scripts/check_pnl.py", "--assert-positive"],
-        "timeout_seconds": 60
+        "description": "Run tests to verify output",
+        "command": "python -m pytest --tb=short -q",
+        "timeout_seconds": 300
       },
       "repair": {
-        "cooldown_seconds": 1800,
+        "cooldown_seconds": 300,
         "strategies": [
           {
-            "id": "claude-fix-params",
-            "description": "Fix by adjusting model parameters",
-            "command": "claude code --print \"Fix the P&L model in {workspace}. Validator output: {validate_output}. Read {report_path}.\""
+            "id": "claude",
+            "description": "Ask claude to fix it",
+            "command": "claude --print \"Fix {task_name} in {workspace}. Issue: {issue_summary}. See {report_path}.\""
           },
           {
-            "id": "codex-rewrite",
-            "description": "Rewrite the core logic",
-            "command": "codex exec \"P&L model in {workspace} exits 0 but validator says: {validate_output}. Rewrite scripts/run_pnl_model.py so result is positive.\""
+            "id": "codex",
+            "description": "Ask codex to fix it",
+            "command": "codex -q \"Fix {task_name}: {issue_summary}. See {report_path}.\""
           }
         ]
       }
@@ -140,172 +231,211 @@ Config with result validation and multi-strategy repair:
 }
 ```
 
-Run a task:
+### Top-level fields
 
-```bash
-open-monitor run --config ./open-monitor.json nightly-sync
-```
+| Field | Default | Meaning |
+| ------- | --------- | --------- |
+| `workspace` | config file directory | Working directory for tasks |
+| `state_dir` | OS-specific (see below) | Where state and logs are stored |
+| `reports_dir` | `<state_dir>/reports` | Where incident reports are written |
 
-Run a task with an override command:
+### Task fields
 
-```bash
-open-monitor run --config ./open-monitor.json nightly-sync -- python3 scripts/nightly_sync.py --full
-```
+| Field | Meaning |
+| ------- | --------- |
+| `name` | Unique task name |
+| `description` | Human-readable description |
+| `command` | Shell command or list of strings |
+| `expected_interval_seconds` | Alert if no successful run within this window |
+| `max_runtime_seconds` | Alert if task is still running after this long |
+| `env` | Extra environment variables (object) |
+| `validate` | Result validation step (see below) |
+| `repair` | Repair configuration (see below) |
 
-Check health and attempt repair:
-
-```bash
-open-monitor check --config ./open-monitor.json --repair
-```
-
-## How It Works
-
-Open Monitor keeps simple JSON state and log files. That means it does not need a database (structured data storage service) to start.
-
-By default it stores files in an operating-system-friendly state folder:
-
-- macOS: `~/Library/Application Support/open-monitor`
-- Linux: `$XDG_STATE_HOME/open-monitor` or `~/.local/state/open-monitor`
-- Windows: `%APPDATA%\\open-monitor`
-
-If you set `state_dir` in the config, it uses that instead.
-
-Files you will usually see:
-
-- `tasks/<task>.json`: latest known state for each task
-- `runs/<task>/<run>.json`: one file per recorded run
-- `logs/<task>/<run>.stdout.log`: saved standard output
-- `logs/<task>/<run>.stderr.log`: saved error output
-- `reports/<incident>.md`: human-readable report
-- `reports/<incident>.json`: machine-readable report
-
-## Cross-Platform Scheduling Examples
-
-The monitor is scheduler-agnostic. That means you can use the same monitor with different schedulers.
-
-Examples:
-
-1. `cron` example on Linux or macOS:
-
-```cron
-0 * * * * cd /path/to/project && /usr/bin/env open-monitor run --config ./open-monitor.json hourly-job
-*/5 * * * * cd /path/to/project && /usr/bin/env open-monitor check --config ./open-monitor.json --repair
-```
-
-2. `launchd` example on macOS:
-
-- Run `open-monitor run --config /path/to/open-monitor.json hourly-job` as the task program.
-- Run `open-monitor check --config /path/to/open-monitor.json --repair` every 5 minutes in a second plist file.
-
-3. Windows Task Scheduler example:
-
-- Program: `py`
-- Arguments: `-m open_monitor.cli check --config C:\path\open-monitor.json --repair`
-- Start in: `C:\path\to\project`
-
-Counterexample:
-
-- If you schedule the real job directly and never call `open-monitor run`, Open Monitor cannot know whether that run succeeded unless you add your own heartbeat integration.
-
-## Result Validation
-
-Add a `validate` block to any task to check the actual outcome after a successful run.
+### `validate` block
 
 ```json
 "validate": {
-  "description": "Assert that computed P&L is positive",
-  "command": ["python3", "scripts/check_pnl.py", "--assert-positive"],
-  "timeout_seconds": 60
+  "command": "python -m pytest",
+  "description": "Run tests",
+  "timeout_seconds": 300
 }
 ```
 
-The validate command receives the same placeholders as the repair command (`{workspace}`, `{task_name}`, etc.).
-If it exits non-zero the run is marked `validation-failed` and becomes an incident even when the task's own exit code was 0.
+Runs after every successful task execution. If it exits non-zero, the run is marked `validation-failed` — even when the task itself exited 0.
 
-This solves the common AI-agent failure mode: the agent reports "done" but the actual result does not meet requirements.
-
-## Multi-Strategy Repair
-
-Instead of a single `repair.command`, list several strategies.
-Open Monitor tries them in order and stops as soon as one passes post-repair validation.
+### `repair` block
 
 ```json
 "repair": {
-  "cooldown_seconds": 1800,
+  "cooldown_seconds": 300,
   "strategies": [
-    { "id": "fast-fix",  "command": "...", "description": "Quick parameter tweak" },
-    { "id": "deep-fix",  "command": "...", "description": "Full logic rewrite" }
+    { "id": "claude", "command": "...", "description": "..." },
+    { "id": "codex",  "command": "...", "description": "..." }
   ]
 }
 ```
 
-Every attempt is recorded in the incident report, so you can see exactly which strategy worked and which ones failed.
-Using a single `repair.command` still works exactly as before.
+Strategies are tried in order. Open Monitor stops when one passes post-repair validation.  
+A single `"command"` string is also accepted (backward-compatible).
 
-## Repair Command Design
+---
 
-The repair command is a normal shell command with placeholders.
+## Repair command template variables
 
-Supported placeholders:
+Use `{variable}` placeholders in any repair command:
 
-- `{task_name}`: the configured task name
-- `{task_description}`: the task description
-- `{issue_type}`: failed, stale, validation-failed, never-ran, or hung
-- `{issue_summary}`: short human summary
-- `{validate_output}`: the first 500 chars of the validator's stdout+stderr (empty if no validator)
-- `{workspace}`: workspace root path
-- `{state_dir}`: monitor state folder
-- `{report_path}`: generated markdown report path
-- `{report_json_path}`: generated JSON report path
-- `{log_path}`: most relevant log path
-- `{last_run_id}`: last known run id
-- `{last_exit_code}`: last known exit code
-- `{strategy_id}`: current strategy id (multi-strategy only)
-- `{strategy_description}`: current strategy description (multi-strategy only)
+| Variable | Value |
+| ---------- | ------- |
+| `{ai_tool}` | Auto-detected AI tool name (`claude`, `codex`, `openclaw`, …) |
+| `{task_name}` | Configured task name |
+| `{task_description}` | Task description |
+| `{issue_type}` | `failed` / `validation-failed` / `stale` / `hung` / `never-ran` |
+| `{issue_summary}` | Human-readable incident summary |
+| `{validate_output}` | First 500 chars of validator stdout+stderr |
+| `{workspace}` | Workspace root path |
+| `{state_dir}` | State folder path |
+| `{report_path}` | Incident markdown report path |
+| `{report_json_path}` | Incident JSON report path |
+| `{log_path}` | Most relevant log file path |
+| `{last_run_id}` | Last recorded run id |
+| `{last_exit_code}` | Last recorded exit code |
+| `{strategy_id}` | Current strategy id (multi-strategy) |
+| `{strategy_description}` | Current strategy description (multi-strategy) |
 
-Examples:
+**Example using `{ai_tool}`** — lets the same config work regardless of which AI tool is installed:
 
-1. Claude Code example:
-
-```bash
-claude code --print "Fix task {task_name} in {workspace}. Problem: {issue_summary}. Read {report_path} and {log_path}."
+```json
+"command": "{ai_tool} --print \"Fix {task_name}: {issue_summary}. See {report_path}.\""
 ```
 
-2. Codex example:
+---
+
+## AI tool auto-detection
+
+`open-monitor init` and `open-monitor check --repair` automatically detect which AI tool to use.
+
+Detection order (first installed wins):
+
+1. `OPEN_MONITOR_AI_TOOL` environment variable (explicit override)
+2. `claude` (Claude Code)
+3. `codex` (OpenAI Codex CLI)
+4. `openclaw`
+5. `opencode`
+6. `aider`
+
+Override at any time:
 
 ```bash
-codex exec "Repair the failing task {task_name} in {workspace}. Use {report_path} and {log_path}, then explain what changed."
+OPEN_MONITOR_AI_TOOL=codex open-monitor check --repair --config ./open-monitor.json
 ```
 
-3. Plain shell example:
+---
+
+## Incident types
+
+| Type | Meaning |
+| ------ | --------- |
+| `failed` | Task exited non-zero |
+| `validation-failed` | Task exited 0 but validate command failed |
+| `stale` | No successful run within `expected_interval_seconds` |
+| `hung` | Task has been running longer than `max_runtime_seconds` |
+| `never-ran` | Task has never run since first observation |
+
+---
+
+## State and log files
+
+By default stored in an OS-appropriate folder:
+
+| OS | Default location |
+| ---- | ----------------- |
+| macOS | `~/Library/Application Support/open-monitor` |
+| Linux | `$XDG_STATE_HOME/open-monitor` or `~/.local/state/open-monitor` |
+| Windows | `%APPDATA%\open-monitor` |
+
+Override with `state_dir` in config or `OPEN_MONITOR_STATE_DIR` environment variable.
+
+File layout:
+
+```text
+.open-monitor/
+  tasks/<task>.json           # latest task state
+  runs/<task>/<run-id>.json   # per-run record
+  logs/<task>/<run-id>.stdout.log
+  logs/<task>/<run-id>.stderr.log
+  reports/<incident-id>.md    # human-readable report
+  reports/<incident-id>.json  # machine-readable report
+```
+
+---
+
+## Scheduler integration (cron, launchd, systemd)
+
+Open Monitor is scheduler-agnostic. You can use it with any job scheduler.
+
+**cron (Linux / macOS):**
+
+```cron
+0 * * * * cd /path/to/project && open-monitor run --config ./open-monitor.json hourly-job
+*/5 * * * * cd /path/to/project && open-monitor check --config ./open-monitor.json --repair
+```
+
+**launchd (macOS):**
+
+```xml
+<key>ProgramArguments</key>
+<array>
+  <string>open-monitor</string>
+  <string>run</string>
+  <string>--config</string>
+  <string>/path/to/open-monitor.json</string>
+  <string>my-task</string>
+</array>
+```
+
+**systemd (Linux):**
+
+```ini
+# /etc/systemd/system/open-monitor-check.service
+[Service]
+ExecStart=open-monitor check --config /path/to/open-monitor.json --repair
+WorkingDirectory=/path/to/project
+```
+
+**Windows Task Scheduler:**
+
+- Program: `py`
+- Arguments: `-m open_monitor check --config C:\path\open-monitor.json --repair`
+
+---
+
+## Publishing the Homebrew tap
+
+1. Create a GitHub repo named `homebrew-tap` (or `homebrew-open-monitor`).
+2. Copy `Formula/open-monitor.rb` into a `Formula/` folder in that repo.
+3. Tag a release (`git tag v0.2.0 && git push --tags`).
+4. Generate the sha256: `curl -L <tarball-url> | shasum -a 256`
+5. Update `sha256` in the formula.
+
+Users can then install with:
 
 ```bash
-python3 scripts/send_alert.py --task {task_name} --report {report_path}
+brew tap <your-github-username>/tap
+brew install open-monitor
 ```
 
-## Skill
-
-This repository also includes a reusable skill at `skill/open-monitor-guardian/SKILL.md`.
-
-Simple meaning:
-
-- The skill teaches an AI agent how to install Open Monitor, wrap jobs, enable checking, and wire in repair commands.
-
-Professional meaning:
-
-- The skill is a compact operating guide that helps Codex-style agents add scheduled-task monitoring to another project with consistent setup steps.
+---
 
 ## Development
 
-Run tests:
-
 ```bash
+git clone https://github.com/liasy032/open-monitor.git
+cd open-monitor
+pip install -e ".[dev]"
 python3 -m pytest
 ```
 
-## Short Recap
+---
 
-- Open Monitor watches automatic jobs.
-- It reports failures, silence, and hangs.
-- It can call an AI repair tool.
-- It is designed to work on macOS, Linux, and Windows.
+Also available: [中文文档 README.zh.md](README.zh.md)
